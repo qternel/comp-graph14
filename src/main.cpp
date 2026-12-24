@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -62,15 +63,127 @@ void main()
 constexpr char fragmentSource[] = R"glsl(
 #version 330 core
 in vec2 textureUv;
+in vec3 worldPosition;
+in vec3 worldNormal;
+
 uniform sampler2D uTexture;
+uniform vec3 uCameraPosition;
+uniform int uLightType[3];          // 0 — точечный, 1 — направленный, 2 — прожектор.
+uniform vec3 uLightPosition[3];     // Для направленного источника не используется.
+uniform vec3 uLightDirection[3];    // Направление лучей; для точечного источника не используется.
+uniform float uLightIntensity[3];
+uniform float uLightConeAngle[3];  // Полная ширина конуса в градусах для прожектора.
+
 out vec4 fragmentColor;
 
-// Задаёт цвет фрагмента по интерполированным UV и текстуре модели.
+// Считает вклад трёх типов источников с учётом нормали поверхности.
 void main()
 {
-    fragmentColor = texture(uTexture, textureUv);
+    // These values depend on texture sampling, vertex data and uniforms,
+    // so they must be regular variables rather than GLSL compile-time constants.
+    vec4 texel = texture(uTexture, textureUv);
+    vec3 albedo = texel.rgb;
+    vec3 normal = normalize(worldNormal);
+    vec3 viewDirection = normalize(uCameraPosition - worldPosition);
+
+    // Небольшое рассеянное освещение не даёт теневым сторонам полностью чернеть.
+    vec3 illumination = vec3(0.20);
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (uLightIntensity[i] <= 0.0)
+            continue;
+
+        vec3 lightDirection;
+        float attenuation = 1.0;
+
+        if (uLightType[i] == 1)
+        {
+            // Направленный источник: все лучи параллельны.
+            lightDirection = normalize(-uLightDirection[i]);
+        }
+        else
+        {
+            // Точечный источник и прожектор находятся в заданной точке.
+            vec3 toLight = uLightPosition[i] - worldPosition;
+            float distanceToLight = length(toLight);
+            if (distanceToLight <= 0.0001)
+                continue;
+
+            lightDirection = toLight / distanceToLight;
+            attenuation = 1.0 / (1.0 + 0.07 * distanceToLight
+                                      + 0.017 * distanceToLight * distanceToLight);
+
+            if (uLightType[i] == 2)
+            {
+                // Для прожектора оставляем только фрагменты внутри светового конуса.
+                vec3 fromLight = -lightDirection;
+                float cosine = dot(normalize(uLightDirection[i]), fromLight);
+                float outerCosine = cos(radians(uLightConeAngle[i] * 0.5));
+                float innerCosine = cos(radians(max(uLightConeAngle[i] * 0.5 - 5.0, 0.5)));
+                attenuation *= smoothstep(outerCosine, innerCosine, cosine);
+            }
+        }
+
+        // Диффузная составляющая зависит от угла между нормалью и направлением на свет.
+        float diffuse = max(dot(normal, lightDirection), 0.0);
+
+        // Небольшой блик по модели Блинна — Фонга подчёркивает форму поверхностей.
+        vec3 halfDirection = normalize(lightDirection + viewDirection);
+        float specular = diffuse > 0.0
+            ? pow(max(dot(normal, halfDirection), 0.0), 32.0)
+            : 0.0;
+
+        illumination += uLightIntensity[i] * attenuation
+                      * (0.85 * diffuse + 0.12 * specular);
+    }
+
+    fragmentColor = vec4(albedo * illumination, texel.a);
 }
 )glsl";
+
+// Тип источника определяет, какие из его параметров участвуют в расчёте.
+enum class LightType : GLint
+{
+    Point = 0,
+    Directional = 1,
+    Spot = 2
+};
+
+struct LightSource
+{
+    LightType type;
+    std::array<float, 3> position;
+    std::array<float, 3> direction;
+    float intensity;
+    float coneAngle;
+};
+
+const std::array<LightSource, 3> defaultLights = {{
+    {LightType::Point,        {0.f, 3.0f, 0.f},  {0.f, -1.f, 0.f},       1.20f, 0.f},
+    {LightType::Directional, {0.f, 0.f, 0.f},    {-0.4f, -1.f, -0.25f}, 0.55f, 0.f},
+    {LightType::Spot,        {-2.f, 3.0f, 1.5f}, {0.f, -1.f, -0.2f},    2.00f, 36.f}
+}};
+
+// Поворачивает направление лучей вокруг вертикальной оси и по высоте.
+void rotateLightDirection(LightSource& light, float yawDelta, float pitchDelta)
+{
+    const auto& direction = light.direction;
+    const float length = std::sqrt(direction[0] * direction[0]
+                                 + direction[1] * direction[1]
+                                 + direction[2] * direction[2]);
+    if (length <= 0.0001f)
+        return;
+
+    const float x = direction[0] / length;
+    const float y = direction[1] / length;
+    const float z = direction[2] / length;
+    const float yaw = std::atan2(z, x) + yawDelta;
+    const float currentPitch = std::asin(std::clamp(y, -1.f, 1.f));
+    const float pitch = std::clamp(currentPitch + pitchDelta, -1.45f, 1.45f);
+    const float horizontal = std::cos(pitch);
+    light.direction = {horizontal * std::cos(yaw), std::sin(pitch), horizontal * std::sin(yaw)};
+}
 
 // Компилирует оба шейдера и связывает их в одну программу OpenGL.
 GLuint createProgram()
@@ -241,6 +354,18 @@ void showScene(sf::Window& window, const std::filesystem::path& assets)
     const GLint offset = glGetUniformLocation(program, "uOffset");
     const GLint scale = glGetUniformLocation(program, "uScale");
     const GLint aspect = glGetUniformLocation(program, "uAspect");
+    const GLint cameraPosition = glGetUniformLocation(program, "uCameraPosition");
+    const GLint lightType = glGetUniformLocation(program, "uLightType[0]");
+    const GLint lightPosition = glGetUniformLocation(program, "uLightPosition[0]");
+    const GLint lightDirection = glGetUniformLocation(program, "uLightDirection[0]");
+    const GLint lightIntensity = glGetUniformLocation(program, "uLightIntensity[0]");
+    const GLint lightConeAngle = glGetUniformLocation(program, "uLightConeAngle[0]");
+
+    // Все три источника включены одновременно и могут настраиваться во время работы.
+    auto lights = defaultLights;
+    std::size_t selectedLight = 0;
+    glUniform3f(cameraPosition, 6.0f, 5.3f, 9.0f);
+
     // Буфер глубины оставляет видимыми ближайшие поверхности.
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
@@ -269,7 +394,75 @@ void showScene(sf::Window& window, const std::filesystem::path& assets)
         {
             const auto* key = event->getIf<sf::Event::KeyPressed>();
             if (event->is<sf::Event::Closed>() || (key && key->scancode == sf::Keyboard::Scancode::Escape))
+            {
                 running = false;
+            }
+            else if (key)
+            {
+                auto& light = lights[selectedLight];
+                switch (key->scancode)
+                {
+                case sf::Keyboard::Scancode::Num1:
+                    selectedLight = 0;
+                    break;
+                case sf::Keyboard::Scancode::Num2:
+                    selectedLight = 1;
+                    break;
+                case sf::Keyboard::Scancode::Num3:
+                    selectedLight = 2;
+                    break;
+                case sf::Keyboard::Scancode::R:
+                    // Возвращаем выбранному источнику исходные параметры.
+                    light = defaultLights[selectedLight];
+                    break;
+                case sf::Keyboard::Scancode::J:
+                    if (light.type != LightType::Directional) light.position[0] -= 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::L:
+                    if (light.type != LightType::Directional) light.position[0] += 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::I:
+                    if (light.type != LightType::Directional) light.position[2] -= 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::K:
+                    if (light.type != LightType::Directional) light.position[2] += 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::U:
+                    if (light.type != LightType::Directional) light.position[1] += 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::O:
+                    if (light.type != LightType::Directional) light.position[1] -= 0.15f;
+                    break;
+                case sf::Keyboard::Scancode::Left:
+                    if (light.type != LightType::Point) rotateLightDirection(light, -0.08f, 0.f);
+                    break;
+                case sf::Keyboard::Scancode::Right:
+                    if (light.type != LightType::Point) rotateLightDirection(light, 0.08f, 0.f);
+                    break;
+                case sf::Keyboard::Scancode::Up:
+                    if (light.type != LightType::Point) rotateLightDirection(light, 0.f, 0.08f);
+                    break;
+                case sf::Keyboard::Scancode::Down:
+                    if (light.type != LightType::Point) rotateLightDirection(light, 0.f, -0.08f);
+                    break;
+                case sf::Keyboard::Scancode::Z:
+                    light.intensity = std::max(0.f, light.intensity - 0.1f);
+                    break;
+                case sf::Keyboard::Scancode::X:
+                    light.intensity = std::min(5.f, light.intensity + 0.1f);
+                    break;
+                case sf::Keyboard::Scancode::B:
+                    if (light.type == LightType::Spot)
+                        light.coneAngle = std::max(5.f, light.coneAngle - 2.f);
+                    break;
+                case sf::Keyboard::Scancode::N:
+                    if (light.type == LightType::Spot)
+                        light.coneAngle = std::min(90.f, light.coneAngle + 2.f);
+                    break;
+                default:
+                    break;
+                }
+            }
         }
         if (!running)
             break;
@@ -300,6 +493,26 @@ void showScene(sf::Window& window, const std::filesystem::path& assets)
         glViewport(0, 0, static_cast<GLsizei>(size.x), viewportHeight);
         glUniform1f(aspect, static_cast<float>(size.x) / static_cast<float>(viewportHeight));
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        std::array<GLint, 3> lightTypes{};
+        std::array<std::array<GLfloat, 3>, 3> lightPositions{};
+        std::array<std::array<GLfloat, 3>, 3> lightDirections{};
+        std::array<GLfloat, 3> lightIntensities{};
+        std::array<GLfloat, 3> lightConeAngles{};
+        for (std::size_t i = 0; i < lights.size(); ++i)
+        {
+            lightTypes[i] = static_cast<GLint>(lights[i].type);
+            lightPositions[i] = lights[i].position;
+            lightDirections[i] = lights[i].direction;
+            lightIntensities[i] = lights[i].intensity;
+            lightConeAngles[i] = lights[i].coneAngle;
+        }
+        glUniform1iv(lightType, static_cast<GLsizei>(lights.size()), lightTypes.data());
+        glUniform3fv(lightPosition, static_cast<GLsizei>(lights.size()), lightPositions[0].data());
+        glUniform3fv(lightDirection, static_cast<GLsizei>(lights.size()), lightDirections[0].data());
+        glUniform1fv(lightIntensity, static_cast<GLsizei>(lights.size()), lightIntensities.data());
+        glUniform1fv(lightConeAngle, static_cast<GLsizei>(lights.size()), lightConeAngles.data());
+
         glUniform1f(scale, 1.f);
         for (const auto& object : scene)
         {
